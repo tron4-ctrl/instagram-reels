@@ -78,26 +78,31 @@ def test_media_host_allowlist_rejects_non_instagram_urls():
     assert not sync_posts._is_instagram_media_host("http://scontent.cdninstagram.com/image.jpg")
 
 
-def test_gallery_metadata_merges_post_and_first_media_event(monkeypatch):
+def test_ytdlp_metadata_uses_logged_out_photo_mode_and_first_carousel_slide(monkeypatch):
     class FakeResult:
         returncode = 0
         stderr = ""
-        stdout = json.dumps([
-            [2, {
-                "post_shortcode": "ABC_123",
+        stdout = json.dumps({
+            "_type": "playlist",
+            "id": "ABC_123",
+            "title": "Post by troy_creator",
+            "description": "Parent Post caption",
+            "channel": "troy_creator",
+            "uploader": "TROY Creator",
+            "timestamp": 1795170600,
+            "entries": [{
+                "id": "FIRST_SLIDE",
                 "description": "Parent Post caption",
-                "username": "troy_creator",
-                "fullname": "TROY Creator",
-                "post_date": "2026-11-20",
+                "channel": "troy_creator",
+                "uploader": "TROY Creator",
+                "timestamp": 1795170600,
+                "thumbnails": [
+                    {"url": "https://scontent.cdninstagram.com/small.jpg", "width": 320, "height": 320},
+                    {"url": "https://scontent.cdninstagram.com/first-thumbnail.jpg", "width": 1080, "height": 1350},
+                ],
+                "formats": [],
             }],
-            [3, "https://scontent.cdninstagram.com/first.mp4", {
-                "sidecar_shortcode": "ABC_123",
-                "sidecar_media_id": "991122",
-                "display_url": "https://scontent.cdninstagram.com/first-thumbnail.jpg",
-                "video_url": "https://scontent.cdninstagram.com/first.mp4",
-                "num": 1,
-            }],
-        ])
+        })
 
     captured = {}
 
@@ -106,35 +111,67 @@ def test_gallery_metadata_merges_post_and_first_media_event(monkeypatch):
         captured["kwargs"] = kwargs
         return FakeResult()
 
-    monkeypatch.setattr(sync_posts.sync_reels, "_cookiefile_from_env", lambda: "/tmp/fake-cookies.txt")
+    monkeypatch.setattr(sync_posts.sync_reels, "_cookiefile_from_env", lambda: None)
     monkeypatch.setattr(sync_posts.subprocess, "run", fake_run)
-    item = sync_posts.gallery_metadata("https://www.instagram.com/p/ABC_123/")
+    item = sync_posts.yt_dlp_metadata("https://www.instagram.com/p/ABC_123/")
+
     assert item["_troy_image_url"].endswith("/first-thumbnail.jpg")
     assert item["description"] == "Parent Post caption"
     assert item["username"] == "troy_creator"
+    assert item["fullname"] == "TROY Creator"
     assert item["sidecar_shortcode"] == "ABC_123"
-    assert "--range" in captured["command"]
-    assert captured["command"][captured["command"].index("--range") + 1] == "1"
-    assert "--option" in captured["command"]
-    assert captured["command"][captured["command"].index("--option") + 1] ==         "extractor.instagram.api=graphql"
-    assert "--cookies" in captured["command"]
-    assert captured["kwargs"]["timeout"] == 90
+    assert "yt_dlp" in captured["command"]
+    assert "--ignore-no-formats-error" in captured["command"]
+    assert "--dump-single-json" in captured["command"]
+    assert "--skip-download" in captured["command"]
+    assert captured["command"][captured["command"].index("--playlist-items") + 1] == "1"
+    assert "--cookies" not in captured["command"]
+    assert captured["kwargs"]["timeout"] == 120
 
 
-def test_gallery_metadata_reports_gallery_dl_error_event(monkeypatch):
+def test_ytdlp_metadata_adds_optional_cookie_file(monkeypatch):
     class FakeResult:
         returncode = 0
         stderr = ""
-        stdout = json.dumps([[-1, {"error": "LoginRequired", "message": "login required"}]])
+        stdout = json.dumps({
+            "id": "SINGLE1",
+            "title": "Post by photo_user",
+            "channel": "photo_user",
+            "thumbnails": [{
+                "url": "https://scontent.cdninstagram.com/photo.jpg",
+                "width": 1080,
+                "height": 1080,
+            }],
+        })
+
+    captured = {}
+    monkeypatch.setattr(sync_posts.sync_reels, "_cookiefile_from_env", lambda: "/tmp/test-cookies.txt")
+
+    def fake_run(command, **kwargs):
+        captured["command"] = command
+        return FakeResult()
+
+    monkeypatch.setattr(sync_posts.subprocess, "run", fake_run)
+    item = sync_posts.yt_dlp_metadata("https://www.instagram.com/p/SINGLE1/")
+    assert item["_troy_image_url"].endswith("/photo.jpg")
+    assert captured["command"][captured["command"].index("--cookies") + 1] == "/tmp/test-cookies.txt"
+
+
+def test_ytdlp_metadata_reports_extraction_failure(monkeypatch):
+    class FakeResult:
+        returncode = 1
+        stderr = "Instagram sent an empty media response"
+        stdout = ""
 
     monkeypatch.setattr(sync_posts.sync_reels, "_cookiefile_from_env", lambda: None)
     monkeypatch.setattr(sync_posts.subprocess, "run", lambda *args, **kwargs: FakeResult())
     try:
-        sync_posts.gallery_metadata("https://www.instagram.com/p/ABC_123/")
+        sync_posts.yt_dlp_metadata("https://www.instagram.com/p/ABC_123/")
     except RuntimeError as exc:
-        assert "login required" in str(exc)
+        assert "empty media response" in str(exc)
     else:
-        raise AssertionError("gallery-dl error event was not reported")
+        raise AssertionError("yt-dlp extraction error was not reported")
+
 
 
 def test_existing_post_is_immutable_except_duplicate_count(tmp_path, monkeypatch):
@@ -188,7 +225,7 @@ def test_process_publishes_post_and_first_preview(tmp_path, monkeypatch):
     monkeypatch.setattr(sync_posts, "DATA", data_path)
     monkeypatch.setattr(sync_posts, "COVERS", cover_dir)
     monkeypatch.setattr(sync_posts, "LOG", tmp_path / "ingestion_log.jsonl")
-    monkeypatch.setattr(sync_posts, "gallery_metadata", lambda url: sample_metadata())
+    monkeypatch.setattr(sync_posts, "yt_dlp_metadata", lambda url: sample_metadata())
 
     image_buffer = BytesIO()
     Image.new("RGB", (320, 240), "navy").save(image_buffer, format="JPEG")
@@ -222,7 +259,7 @@ def test_process_skips_duplicate_without_downloading(tmp_path, monkeypatch):
     monkeypatch.setattr(sync_posts, "DATA", data_path)
     monkeypatch.setattr(
         sync_posts,
-        "gallery_metadata",
+        "yt_dlp_metadata",
         lambda url: (_ for _ in ()).throw(AssertionError("duplicate should not download")),
     )
 

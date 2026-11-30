@@ -71,83 +71,51 @@ def load_posts() -> list[dict]:
     return value
 
 
-def _gallery_events(stdout: str) -> tuple[dict, list[dict], list[dict]]:
-    """Decode gallery-dl's event-array JSON and tolerate JSONL output too."""
-    payload = None
-    try:
-        payload = json.loads(stdout.strip())
-    except json.JSONDecodeError:
-        payload = []
-        for line in stdout.splitlines():
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                payload.append(json.loads(line))
-            except json.JSONDecodeError:
-                continue
-
-    if not isinstance(payload, list):
-        payload = [payload]
-
-    post_metadata: dict = {}
-    file_events: list[dict] = []
-    errors: list[dict] = []
-
-    for event in payload:
-        if isinstance(event, dict):
-            if event.get("error"):
-                errors.append(event)
-            elif event.get("display_url") or event.get("url"):
-                file_events.append(event)
+def _largest_thumbnail_url(info: dict) -> str | None:
+    """Return the largest valid still-image URL from a yt-dlp info dict."""
+    candidates = []
+    for thumb in info.get("thumbnails") or []:
+        if not isinstance(thumb, dict):
             continue
-
-        if not isinstance(event, list) or not event:
+        url = thumb.get("url")
+        if not isinstance(url, str) or not url:
             continue
+        width = thumb.get("width") or 0
+        height = thumb.get("height") or 0
+        try:
+            area = int(width) * int(height)
+        except (TypeError, ValueError):
+            area = 0
+        candidates.append((area, url))
 
-        # gallery-dl Message.Directory = 2, Message.Url = 3.
-        message_type = event[0]
-        if message_type == 2:
-            # Current DataJob emits [2, metadata]; accept [2, unused, metadata]
-            # too, matching the public message protocol documentation.
-            metadata = next((v for v in reversed(event[1:]) if isinstance(v, dict)), {})
-            post_metadata.update(metadata)
-        elif message_type == 3:
-            media_url = event[1] if len(event) > 1 and isinstance(event[1], str) else ""
-            media_metadata = event[2] if len(event) > 2 and isinstance(event[2], dict) else {}
-            merged = {**post_metadata, **media_metadata}
-            if media_url or merged.get("display_url") or merged.get("thumbnail_url") or merged.get("url"):
-                # Prefer Instagram's image rendition. The gallery-dl file URL can
-                # be an MP4 when the first carousel slide is a video.
-                merged["_troy_image_url"] = (
-                    merged.get("display_url")
-                    or merged.get("thumbnail_url")
-                    or media_url
-                    or merged.get("url")
-                )
-                file_events.append(merged)
-        elif message_type == -1 and len(event) > 1 and isinstance(event[1], dict):
-            errors.append(event[1])
-
-    return post_metadata, file_events, errors
+    direct = info.get("thumbnail")
+    if isinstance(direct, str) and direct:
+        candidates.append((0, direct))
+    if not candidates:
+        return None
+    return max(candidates, key=lambda item: item[0])[1]
 
 
-def gallery_metadata(url: str) -> dict:
-    """Return Post-level metadata merged with only the first media item."""
+def yt_dlp_metadata(url: str) -> dict:
+    """Extract a Post and its first slide through yt-dlp's Instagram extractor.
+
+    yt-dlp supports Instagram's logged-out public Post query when curl-cffi
+    impersonation support is installed. --ignore-no-formats-error retains the
+    metadata for photo-only posts. For carousels,
+    --playlist-items 1 limits processing to the first slide.
+    """
     cookiefile = sync_reels._cookiefile_from_env()
     command = [
         sys.executable,
         "-m",
-        "gallery_dl",
-        # Instagram's REST media endpoint can return 401 for public posts
-        # when accessed without a logged-in session. GraphQL is a separate
-        # supported gallery-dl API mode and is the no-cookie path we test first.
-        "--option",
-        "extractor.instagram.api=graphql",
-        "--range",
+        "yt_dlp",
+        "--ignore-no-formats-error",
+        "--skip-download",
+        "--dump-single-json",
+        "--no-warnings",
+        "--no-progress",
+        "--playlist-items",
         "1",
-        "--dump-json",
-        "--no-input",
     ]
     if cookiefile:
         command.extend(["--cookies", cookiefile])
@@ -158,31 +126,62 @@ def gallery_metadata(url: str) -> dict:
             command,
             capture_output=True,
             text=True,
-            timeout=90,
+            timeout=120,
             check=False,
         )
     except FileNotFoundError as exc:
         raise RuntimeError(
-            "gallery-dl is not installed. Install automation/requirements.txt first."
+            "yt-dlp is not installed. Install automation/requirements.txt first."
         ) from exc
     except subprocess.TimeoutExpired as exc:
         raise RuntimeError("Instagram Post metadata request timed out") from exc
 
-    post_metadata, candidates, errors = _gallery_events(result.stdout or "")
-    if result.returncode != 0 or not candidates:
-        if errors:
-            detail = errors[0].get("message") or errors[0].get("error") or str(errors[0])
-        else:
-            detail = (result.stderr or result.stdout or "No first-media metadata returned").strip()
-        raise RuntimeError(f"Instagram Post extraction failed: {str(detail)[-1200:]}")
+    raw_output = (result.stdout or "").strip()
+    info = None
+    if raw_output:
+        try:
+            info = json.loads(raw_output)
+        except json.JSONDecodeError:
+            # Be tolerant of a diagnostic line before yt-dlp's JSON output.
+            for line in reversed(raw_output.splitlines()):
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    info = json.loads(line)
+                    break
+                except json.JSONDecodeError:
+                    continue
 
-    # gallery-dl's --range 1 should emit one file event. Preserve the parent
-    # post shortcode/caption/creator as well as first-slide metadata.
-    item = {**post_metadata, **candidates[0]}
-    image_url = item.get("_troy_image_url") or item.get("display_url") or item.get("url")
+    if result.returncode != 0 or not isinstance(info, dict):
+        detail = (result.stderr or result.stdout or "yt-dlp returned no Post metadata").strip()
+        raise RuntimeError(f"Instagram Post extraction failed: {detail[-1200:]}")
+
+    entries = info.get("entries")
+    is_carousel = isinstance(entries, list) and bool(entries)
+    first = next((entry for entry in entries or [] if isinstance(entry, dict)), None)
+    media_info = first or info
+    image_url = _largest_thumbnail_url(media_info) or _largest_thumbnail_url(info)
     if not image_url:
-        raise RuntimeError("Instagram returned Post metadata but no first-image URL was available")
-    item["_troy_image_url"] = image_url
+        raise RuntimeError(
+            "yt-dlp extracted the Post metadata but returned no first-slide thumbnail URL"
+        )
+
+    # Normalize yt-dlp's field names into the schema already consumed by TROY.
+    item = {
+        "description": media_info.get("description") or info.get("description") or "",
+        "username": media_info.get("channel") or info.get("channel") or "",
+        "fullname": media_info.get("uploader") or info.get("uploader") or "",
+        "uploader_id": media_info.get("uploader_id") or info.get("uploader_id") or "",
+        "timestamp": media_info.get("timestamp") or info.get("timestamp"),
+        "title": info.get("title") or media_info.get("title") or "",
+        "_troy_image_url": image_url,
+    }
+    if is_carousel:
+        item["sidecar_shortcode"] = info.get("id") or canonical_shortcode(url) or "carousel"
+    elif media_info.get("formats"):
+        item["video_url"] = True
+
     return item
 
 
@@ -411,7 +410,7 @@ def process(url: str, dry: bool = False) -> dict:
         }
 
     canonical = canonical_url(shortcode)
-    item = gallery_metadata(canonical)
+    item = yt_dlp_metadata(canonical)
     record, category_info = make_record(item, canonical, records)
     cover_data, sha = download_first_image(item)
 
