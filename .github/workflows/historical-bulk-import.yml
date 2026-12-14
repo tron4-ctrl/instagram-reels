@@ -1,0 +1,106 @@
+name: TROY Historical Instagram Bulk Import
+
+on:
+  workflow_dispatch:
+    inputs:
+      batch_number:
+        description: "Batch number (starts at 1)"
+        required: true
+        default: "1"
+        type: number
+      batch_size:
+        description: "Items in this run (start with 25; maximum 50)"
+        required: true
+        default: "25"
+        type: number
+      dry_run:
+        description: "Preview this batch without downloading or changing files"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+# Share the same lock as the regular Telegram/manual sync so the two flows
+# never write the library at the same time.
+concurrency:
+  group: troy-instagram-library-sync
+  cancel-in-progress: false
+
+jobs:
+  historical-import:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+
+    steps:
+      - name: Checkout selected branch
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Refuse to modify main or other branches
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_REF_NAME" != "feature/historical-bulk-import" ]; then
+            echo "Refusing to run. Select branch feature/historical-bulk-import in the Actions UI."
+            exit 1
+          fi
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install existing TROY dependencies
+        run: |
+          python -m pip install --disable-pip-version-check --no-cache-dir -r automation/requirements.txt
+
+      - name: Run offline import-safety tests
+        run: |
+          python -m pip install --disable-pip-version-check pytest
+          python -m pytest -q automation/tests
+
+      - name: Preview or process selected queue batch
+        env:
+          INSTAGRAM_COOKIES: ${{ secrets.INSTAGRAM_COOKIES }}
+          INSTAGRAM_COOKIES_B64: ${{ secrets.INSTAGRAM_COOKIES_B64 }}
+          BATCH_NUMBER: ${{ inputs.batch_number }}
+          BATCH_SIZE: ${{ inputs.batch_size }}
+          DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--batch-number "$BATCH_NUMBER" --batch-size "$BATCH_SIZE")
+          if [ "$DRY_RUN" = "true" ]; then
+            args+=(--dry-run)
+          fi
+          python automation/historical_bulk_import.py "${args[@]}"
+
+      - name: Validate the complete TROY library
+        run: python automation/validate_library.py
+
+      - name: Commit only validated library changes to this feature branch
+        if: ${{ !inputs.dry_run }}
+        env:
+          BATCH_NUMBER: ${{ inputs.batch_number }}
+        run: |
+          set -euo pipefail
+          git config user.name "instagram-reel-sync[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git add \
+            data/reels.json \
+            data/posts.json \
+            data/meta.json \
+            data/cover_index.json \
+            reel_covers \
+            post_covers \
+            automation/ingestion_log.jsonl
+
+          if git diff --cached --quiet; then
+            echo "No new library records or covers to commit."
+          else
+            git diff --cached --check
+            git commit -m "Import historical Instagram Reels and Posts batch ${BATCH_NUMBER}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+          fi

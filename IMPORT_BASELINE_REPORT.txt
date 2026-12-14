@@ -1,0 +1,29 @@
+TROY HISTORICAL IMPORT — BASELINE COMPARISON
+
+Repository ZIP analyzed: instagram-reels-main (1).zip
+Repository data/reels.json: 3,807 records; 3,807 unique shortcodes.
+Repository data/posts.json: 3 records; 3 unique shortcodes.
+
+Corrected source manifest: 4,723 unique candidates
+  Reels: 3,572
+  Posts: 1,151
+
+Matches already in supplied repository snapshot: 2,958
+  Reels: 2,955
+  Posts: 3
+
+Missing-only import queue: 1765
+  Reels: 617
+  Posts: 1148
+
+Deduplication key: media type + Instagram shortcode.
+The importer also checks the current data/reels.json and data/posts.json immediately before every item. The existing per-type processors repeat their own shortcode check before fetching from Instagram.
+
+Repository checks on the supplied snapshot:
+  python automation/validate_library.py: PASS
+  python -m pytest -q automation/tests after adding the patch: 21 passed
+  historical bulk importer dry-run, batch 1, size 25: 25 planned; no files changed
+
+No existing website data, covers, index.html, existing Reel/Post processors, or classifier files are changed by this patch. It adds only the queue, bulk-import runner, workflow, safety tests, and guide.
+
+Important: the counts above are computed against the uploaded repository ZIP, not a live GitHub API read. Runtime shortcode checks are the final safeguard if the remote branch has changed since the ZIP was downloaded.
