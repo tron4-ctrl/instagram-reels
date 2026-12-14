@@ -1,153 +1,169 @@
-
 name: TROY Historical Instagram Bulk Import
 
 on:
-  workflow_dispatch:
-    inputs:
-      start_batch:
-        description: "Batch to start from (Batches 1 and 2 are already completed)"
-        required: true
-        default: "3"
-        type: number
-      batch_size:
-        description: "Items per batch (maximum 50)"
-        required: true
-        default: "25"
-        type: number
-      dry_run:
-        description: "Preview without downloading or changing files"
-        required: true
-        default: true
-        type: boolean
+workflow_dispatch:
+inputs:
+start_batch:
+description: "Batch to start from (Batches 1 and 2 are already completed)"
+required: true
+default: "3"
+type: number
+end_batch:
+description: "Last batch to process (use the same number as start_batch for one batch)"
+required: true
+default: "3"
+type: number
+batch_size:
+description: "Items per batch (maximum 50)"
+required: true
+default: "25"
+type: number
+dry_run:
+description: "Preview without publishing or changing library files"
+required: true
+default: true
+type: boolean
 
 permissions:
-  contents: write
+contents: write
 
 concurrency:
-  group: troy-instagram-library-sync
-  cancel-in-progress: false
+group: troy-instagram-library-sync
+cancel-in-progress: false
 
 jobs:
-  historical-import:
-    runs-on: ubuntu-latest
-    timeout-minutes: 350
+historical-import:
+runs-on: ubuntu-latest
+timeout-minutes: 350
 
-    steps:
-      - name: Checkout selected branch
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 1
+steps:
+  - name: Checkout selected branch
+    uses: actions/checkout@v4
+    with:
+      fetch-depth: 1
 
-      - name: Refuse to modify main or other branches
-        run: |
-          set -euo pipefail
-          if [ "$GITHUB_REF_NAME" != "feature/historical-bulk-import" ]; then
-            echo "Refusing to run. Select feature/historical-bulk-import."
-            exit 1
+  - name: Refuse to modify main or other branches
+    run: |
+      set -euo pipefail
+      if [ "$GITHUB_REF_NAME" != "feature/historical-bulk-import" ]; then
+        echo "Refusing to run. Select feature/historical-bulk-import."
+        exit 1
+      fi
+
+  - name: Set up Python
+    uses: actions/setup-python@v5
+    with:
+      python-version: "3.12"
+
+  - name: Install existing TROY dependencies
+    run: |
+      python -m pip install --disable-pip-version-check --no-cache-dir -r automation/requirements.txt
+
+  - name: Run offline import-safety tests
+    run: |
+      python -m pip install --disable-pip-version-check pytest
+      python -m pytest -q automation/tests
+
+  - name: Process selected batches sequentially
+    env:
+      START_BATCH: ${{ inputs.start_batch }}
+      END_BATCH: ${{ inputs.end_batch }}
+      BATCH_SIZE: ${{ inputs.batch_size }}
+      DRY_RUN: ${{ inputs.dry_run }}
+      INSTAGRAM_COOKIES: ${{ secrets.INSTAGRAM_COOKIES }}
+      INSTAGRAM_COOKIES_B64: ${{ secrets.INSTAGRAM_COOKIES_B64 }}
+    run: |
+      set -euo pipefail
+
+      if ! [[ "$START_BATCH" =~ ^[0-9]+$ ]]; then
+        echo "Invalid starting batch."
+        exit 1
+      fi
+
+      if ! [[ "$END_BATCH" =~ ^[0-9]+$ ]]; then
+        echo "Invalid ending batch."
+        exit 1
+      fi
+
+      if ! [[ "$BATCH_SIZE" =~ ^[0-9]+$ ]] || (( BATCH_SIZE < 1 || BATCH_SIZE > 50 )); then
+        echo "Batch size must be between 1 and 50."
+        exit 1
+      fi
+
+      TOTAL_BATCHES=$(python - <<'PY'
+      import json
+      import os
+      from pathlib import Path
+
+      path = Path(".github/imports/historical_import_queue.json")
+      payload = json.loads(path.read_text(encoding="utf-8"))
+
+      if payload.get("format") != "troy-historical-import-queue-v1":
+          raise SystemExit("Unsupported historical import queue.")
+
+      items = payload.get("items")
+      if not isinstance(items, list):
+          raise SystemExit("Queue items are missing or invalid.")
+
+      size = int(os.environ["BATCH_SIZE"])
+      print((len(items) + size - 1) // size)
+      PY
+      )
+
+      echo "Queue contains $TOTAL_BATCHES batches."
+      echo "Starting batch: $START_BATCH"
+      echo "Ending batch: $END_BATCH"
+      echo "Batch size: $BATCH_SIZE"
+      echo "Dry run: $DRY_RUN"
+
+      if (( START_BATCH < 1 || START_BATCH > TOTAL_BATCHES )); then
+        echo "Starting batch is outside the available range."
+        exit 1
+      fi
+
+      if (( END_BATCH < START_BATCH || END_BATCH > TOTAL_BATCHES )); then
+        echo "Ending batch must be between the starting batch and total batches."
+        exit 1
+      fi
+
+      git config user.name "instagram-reel-sync[bot]"
+      git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      for ((batch_number=START_BATCH; batch_number<=END_BATCH; batch_number++)); do
+        echo "::group::Historical import batch $batch_number of $TOTAL_BATCHES"
+
+        args=(--batch-number "$batch_number" --batch-size "$BATCH_SIZE")
+
+        if [ "$DRY_RUN" = "true" ]; then
+          args+=(--dry-run)
+        fi
+
+        python automation/historical_bulk_import.py "${args[@]}"
+
+        echo "Validating library after batch $batch_number..."
+        python automation/validate_library.py
+
+        if [ "$DRY_RUN" = "false" ]; then
+          git add \
+            data/reels.json \
+            data/posts.json \
+            data/meta.json \
+            data/cover_index.json \
+            reel_covers \
+            post_covers \
+            automation/ingestion_log.jsonl
+
+          if ! git diff --cached --quiet; then
+            git diff --cached --check
+            git commit -m "Import historical Instagram Reels and Posts batch ${batch_number}"
+            git push origin "HEAD:${GITHUB_REF_NAME}"
+            echo "Batch $batch_number committed and pushed."
+          else
+            echo "No library changes to commit for batch $batch_number."
           fi
+        fi
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+        echo "::endgroup::"
+      done
 
-      - name: Install existing TROY dependencies
-        run: |
-          python -m pip install --disable-pip-version-check --no-cache-dir -r automation/requirements.txt
-
-      - name: Run offline import-safety tests
-        run: |
-          python -m pip install --disable-pip-version-check pytest
-          python -m pytest -q automation/tests
-
-      - name: Process all remaining batches sequentially
-        env:
-          START_BATCH: ${{ inputs.start_batch }}
-          BATCH_SIZE: ${{ inputs.batch_size }}
-          DRY_RUN: ${{ inputs.dry_run }}
-          INSTAGRAM_COOKIES: ${{ secrets.INSTAGRAM_COOKIES }}
-          INSTAGRAM_COOKIES_B64: ${{ secrets.INSTAGRAM_COOKIES_B64 }}
-        run: |
-          set -euo pipefail
-
-          if ! [[ "$START_BATCH" =~ ^[0-9]+$ ]]; then
-            echo "Invalid starting batch."
-            exit 1
-          fi
-
-          if ! [[ "$BATCH_SIZE" =~ ^[0-9]+$ ]] || (( BATCH_SIZE < 1 || BATCH_SIZE > 50 )); then
-            echo "Batch size must be between 1 and 50."
-            exit 1
-          fi
-
-          TOTAL_BATCHES=$(python - <<'PY'
-          import json
-          import os
-          from pathlib import Path
-
-          path = Path(".github/imports/historical_import_queue.json")
-          payload = json.loads(path.read_text(encoding="utf-8"))
-
-          if payload.get("format") != "troy-historical-import-queue-v1":
-              raise SystemExit("Unsupported historical import queue.")
-
-          items = payload.get("items")
-          if not isinstance(items, list):
-              raise SystemExit("Queue items are missing or invalid.")
-
-          size = int(os.environ["BATCH_SIZE"])
-          print((len(items) + size - 1) // size)
-          PY
-          )
-
-          echo "Queue contains $TOTAL_BATCHES batches."
-          echo "Starting from batch $START_BATCH."
-          echo "Batch size: $BATCH_SIZE"
-          echo "Dry run: $DRY_RUN"
-
-          if (( START_BATCH < 1 || START_BATCH > TOTAL_BATCHES )); then
-            echo "Starting batch is outside the available range."
-            exit 1
-          fi
-
-          git config user.name "instagram-reel-sync[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-          for ((batch_number=START_BATCH; batch_number<=TOTAL_BATCHES; batch_number++)); do
-            echo "::group::Historical import batch $batch_number of $TOTAL_BATCHES"
-
-            args=(--batch-number "$batch_number" --batch-size "$BATCH_SIZE")
-
-            if [ "$DRY_RUN" = "true" ]; then
-              args+=(--dry-run)
-            fi
-
-            python automation/historical_bulk_import.py "${args[@]}"
-
-            echo "Validating library after batch $batch_number..."
-            python automation/validate_library.py
-
-            if [ "$DRY_RUN" = "false" ]; then
-              git add \
-                data/reels.json \
-                data/posts.json \
-                data/meta.json \
-                data/cover_index.json \
-                reel_covers \
-                post_covers \
-                automation/ingestion_log.jsonl
-
-              if ! git diff --cached --quiet; then
-                git diff --cached --check
-                git commit -m "Import historical Instagram Reels and Posts batch ${batch_number}"
-                git push origin "HEAD:${GITHUB_REF_NAME}"
-                echo "Batch $batch_number committed and pushed."
-              else
-                echo "No library changes to commit for batch $batch_number."
-              fi
-            fi
-
-            echo "::endgroup::"
-          done
-
-          echo "Finished all batches from $START_BATCH through $TOTAL_BATCHES."
+      echo "Finished batches $START_BATCH through $END_BATCH."
