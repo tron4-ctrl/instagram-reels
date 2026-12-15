@@ -2,8 +2,9 @@
 """Incrementally ingest Instagram photo/video Posts into the TROY library.
 
 Post pipeline:
-URL -> shortcode dedup -> gallery-dl first-media metadata -> first-image
-preview -> shared TROY classifier -> staged update -> independent validation.
+URL -> shortcode dedup -> yt-dlp metadata (gallery-dl fallback) ->
+first-image preview -> shared TROY classifier -> staged update ->
+independent validation.
 
 Only the first media item is stored. Carousel users open the original Instagram
 post to view the remaining slides. Reel data and Reel ingestion are untouched.
@@ -154,12 +155,17 @@ def yt_dlp_metadata(url: str) -> dict:
                     continue
 
     if result.returncode != 0 or not isinstance(info, dict):
-        detail = (result.stderr or result.stdout or "yt-dlp returned no Post metadata").strip()
+        detail = (
+            result.stderr or result.stdout or "yt-dlp returned no Post metadata"
+        ).strip()
         raise RuntimeError(f"Instagram Post extraction failed: {detail[-1200:]}")
 
     entries = info.get("entries")
     is_carousel = isinstance(entries, list) and bool(entries)
-    first = next((entry for entry in entries or [] if isinstance(entry, dict)), None)
+    first = next(
+        (entry for entry in entries or [] if isinstance(entry, dict)),
+        None,
+    )
     media_info = first or info
     image_url = _largest_thumbnail_url(media_info) or _largest_thumbnail_url(info)
     if not image_url:
@@ -178,8 +184,193 @@ def yt_dlp_metadata(url: str) -> dict:
         "_troy_image_url": image_url,
     }
     if is_carousel:
-        item["sidecar_shortcode"] = info.get("id") or canonical_shortcode(url) or "carousel"
+        item["sidecar_shortcode"] = (
+            info.get("id") or canonical_shortcode(url) or "carousel"
+        )
     elif media_info.get("formats"):
+        item["video_url"] = True
+
+    return item
+
+
+def gallery_dl_metadata(url: str) -> dict:
+    """Extract Post metadata and the first media URL using gallery-dl.
+
+    gallery-dl emits a type-2 record for the parent Post and type-3 records
+    for individual media items. --range 1-1 limits media output to the first
+    slide while retaining the parent Post metadata.
+    """
+    cookiefile = sync_reels._cookiefile_from_env()
+    command = [
+        sys.executable,
+        "-m",
+        "gallery_dl",
+        "--dump-json",
+        "--range",
+        "1-1",
+        "--no-colors",
+    ]
+    if cookiefile:
+        command.extend(["--cookies", cookiefile])
+    command.append(url)
+
+    try:
+        result = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+    except FileNotFoundError as exc:
+        raise RuntimeError(
+            "gallery-dl is not installed. Install automation/requirements.txt first."
+        ) from exc
+    except subprocess.TimeoutExpired as exc:
+        raise RuntimeError("gallery-dl Instagram Post extraction timed out") from exc
+
+    raw_output = (result.stdout or "").strip()
+    if result.returncode != 0:
+        detail = (
+            result.stderr or raw_output or "gallery-dl returned no Post metadata"
+        ).strip()
+        raise RuntimeError(f"gallery-dl extraction failed: {detail[-1200:]}")
+    if not raw_output:
+        raise RuntimeError("gallery-dl returned empty Post metadata")
+
+    try:
+        entries = json.loads(raw_output)
+    except json.JSONDecodeError as exc:
+        detail = (result.stderr or raw_output or "no JSON output").strip()
+        raise RuntimeError(
+            f"gallery-dl returned invalid JSON: {detail[-1200:]}"
+        ) from exc
+
+    if not isinstance(entries, list):
+        raise RuntimeError("gallery-dl returned an unexpected JSON structure")
+
+    post_info: dict = {}
+    first_media_info: dict | None = None
+    first_media_url: str | None = None
+
+    for entry in entries:
+        if not isinstance(entry, list) or not entry:
+            continue
+
+        # Type 2 contains the main Post metadata.
+        if entry[0] == 2 and len(entry) >= 2 and isinstance(entry[1], dict):
+            post_info = entry[1]
+
+        # Type 3 contains an individual media item.
+        elif entry[0] == 3 and len(entry) >= 3:
+            media_info = entry[2] if isinstance(entry[2], dict) else {}
+            media_number = media_info.get("num")
+
+            # The command requests only the first item. Keep this guard in case
+            # a gallery-dl version or extractor returns additional entries.
+            if media_number not in (None, 1, "1"):
+                continue
+
+            first_media_info = media_info
+            first_media_url = (
+                media_info.get("display_url")
+                or (entry[1] if isinstance(entry[1], str) else None)
+            )
+            break
+
+    if not isinstance(first_media_info, dict) or not first_media_url:
+        raise RuntimeError(
+            "gallery-dl extracted the Post but returned no first-media image URL"
+        )
+
+    # Prevent accidentally associating media from a different Post with this URL.
+    expected_shortcode = canonical_shortcode(url)
+    extracted_shortcode = (
+        post_info.get("post_shortcode")
+        or first_media_info.get("post_shortcode")
+    )
+    if (
+        expected_shortcode
+        and extracted_shortcode
+        and str(extracted_shortcode) != expected_shortcode
+    ):
+        raise RuntimeError(
+            "gallery-dl returned media for an unexpected Post shortcode"
+        )
+
+    description = (
+        post_info.get("description")
+        or first_media_info.get("description")
+        or ""
+    )
+    username = (
+        post_info.get("username")
+        or first_media_info.get("username")
+        or ""
+    )
+    fullname = (
+        post_info.get("fullname")
+        or first_media_info.get("fullname")
+        or ""
+    )
+    post_date = (
+        post_info.get("post_date")
+        or post_info.get("date")
+        or first_media_info.get("post_date")
+        or first_media_info.get("date")
+    )
+
+    try:
+        media_count = int(
+            post_info.get("count") or first_media_info.get("count") or 1
+        )
+    except (TypeError, ValueError):
+        media_count = 1
+
+    is_carousel = (
+        media_count > 1
+        or bool(post_info.get("sidecar_shortcode"))
+        or bool(first_media_info.get("sidecar_shortcode"))
+        or bool(post_info.get("sidecar_media_id"))
+        or bool(first_media_info.get("sidecar_media_id"))
+    )
+
+    extension = str(first_media_info.get("extension") or "").lower()
+    is_video = (
+        extension in {"mp4", "mov", "m4v", "webm"}
+        or bool(first_media_info.get("video_url"))
+    )
+
+    item = {
+        "description": description,
+        "username": username,
+        "fullname": fullname,
+        "uploader_id": (
+            post_info.get("owner_id")
+            or first_media_info.get("owner_id")
+            or ""
+        ),
+        "timestamp": post_date,
+        "post_date": post_date,
+        "title": post_info.get("title") or "",
+        "_troy_image_url": first_media_url,
+    }
+
+    if is_carousel:
+        item["sidecar_shortcode"] = (
+            post_info.get("sidecar_shortcode")
+            or first_media_info.get("sidecar_shortcode")
+            or expected_shortcode
+            or "carousel"
+        )
+        item["sidecar_media_id"] = (
+            post_info.get("sidecar_media_id")
+            or first_media_info.get("sidecar_media_id")
+            or post_info.get("post_id")
+            or first_media_info.get("post_id")
+        )
+
+    if is_video:
         item["video_url"] = True
 
     return item
@@ -194,7 +385,7 @@ def _is_instagram_media_host(url: str) -> bool:
 
 
 def _cookie_opener():
-    jar = http.cookiejar.MozillaCookieJar()
+    jar = http.cookiejar.MozillaCookieJar(str(COOKIE_FILE))
     if COOKIE_FILE.exists():
         try:
             jar.load(ignore_discard=True, ignore_expires=True)
@@ -206,7 +397,11 @@ def _cookie_opener():
 
 
 def download_first_image(item: dict) -> tuple[bytes, str]:
-    image_url = item.get("_troy_image_url") or item.get("display_url") or item.get("url")
+    image_url = (
+        item.get("_troy_image_url")
+        or item.get("display_url")
+        or item.get("url")
+    )
     if not isinstance(image_url, str) or not _is_instagram_media_host(image_url):
         raise RuntimeError("Instagram did not return a trusted HTTPS media URL")
 
@@ -221,7 +416,9 @@ def download_first_image(item: dict) -> tuple[bytes, str]:
     try:
         with _cookie_opener().open(request, timeout=45) as response:
             if not _is_instagram_media_host(response.geturl()):
-                raise RuntimeError("Post preview redirected outside Instagram media domains")
+                raise RuntimeError(
+                    "Post preview redirected outside Instagram media domains"
+                )
             raw = response.read(MAX_DOWNLOAD_BYTES + 1)
     except Exception as exc:
         raise RuntimeError(f"Post preview image download failed: {exc}") from exc
@@ -249,10 +446,18 @@ def download_first_image(item: dict) -> tuple[bytes, str]:
                 Image.Resampling.LANCZOS,
             )
             output = BytesIO()
-            image.save(output, format="JPEG", quality=90, optimize=True, progressive=True)
+            image.save(
+                output,
+                format="JPEG",
+                quality=90,
+                optimize=True,
+                progressive=True,
+            )
             data = output.getvalue()
     except Exception as exc:
-        raise RuntimeError(f"Post preview is not a valid decodable image: {exc}") from exc
+        raise RuntimeError(
+            f"Post preview is not a valid decodable image: {exc}"
+        ) from exc
 
     return data, hashlib.sha256(data).hexdigest()
 
@@ -357,7 +562,9 @@ def validate(records: list[dict], expected_base: list[dict] | None = None) -> No
         if record.get("cov") != 1:
             raise RuntimeError(f"Post preview is not marked available: {shortcode}")
         if record.get("img") != f"{shortcode}.jpg":
-            raise RuntimeError(f"non-deterministic Post preview filename: {shortcode}")
+            raise RuntimeError(
+                f"non-deterministic Post preview filename: {shortcode}"
+            )
         if not re.fullmatch(r"[0-9a-f]{64}", str(record.get("sha", ""))):
             raise RuntimeError(f"invalid Post preview SHA-256: {shortcode}")
 
@@ -410,9 +617,23 @@ def process(url: str, dry: bool = False) -> dict:
         }
 
     canonical = canonical_url(shortcode)
-    item = yt_dlp_metadata(canonical)
+
+    # Keep yt-dlp as the primary extractor. If extraction or preview download
+    # fails, retry the Post with gallery-dl and its first-media metadata.
+    try:
+        item = yt_dlp_metadata(canonical)
+        cover_data, sha = download_first_image(item)
+    except Exception as yt_error:
+        try:
+            item = gallery_dl_metadata(canonical)
+            cover_data, sha = download_first_image(item)
+        except Exception as gallery_error:
+            raise RuntimeError(
+                "Both Instagram Post extraction methods failed. "
+                f"yt-dlp: {yt_error}; gallery-dl: {gallery_error}"
+            ) from gallery_error
+
     record, category_info = make_record(item, canonical, records)
-    cover_data, sha = download_first_image(item)
 
     if dry:
         return {
